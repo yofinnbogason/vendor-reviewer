@@ -45,8 +45,6 @@ def _to_amount(raw) -> float:
         return 0.0
 
 
-
-
 def _parse_date(s: str) -> datetime:
     if not s: return None
     # Handles "2025-07-28T00:00:00Z" or "2025-07-28"
@@ -64,13 +62,26 @@ def build_timeline(lines: List[Dict]) -> List[Dict]:
     for ln in lines:
         d = ln.get("date") or ln.get("voucherDate")
         desc = (ln.get("description") or ln.get("text") or "").strip()
-        raw_amt = ln.get("balance") if ln.get("balance") is not None else ln.get("amount") or 0
-        amt = _to_amount(raw_amt)   # <<< use robust parser here
+        
+        # --- MODIFIED: Handle both API and local CSV data formats ---
+        # Prioritize debit/credit if available (as in statement.csv)
+        debit = _to_amount(ln.get("debit"))
+        credit = _to_amount(ln.get("credit"))
+        
+        if debit > 0:
+            amt = debit
+        elif credit > 0:
+            amt = -credit
+        else:
+            # Fallback to the 'balance' field from the Payday API, as noted in the original code
+            raw_amt = ln.get("balance") if ln.get("balance") is not None else ln.get("amount") or 0
+            amt = _to_amount(raw_amt)
+        # --- END MODIFIED ---
+        
         out.append({"date": _parse_date(d), "description": desc, "amount": amt})
     out = [x for x in out if x["date"] is not None]
     out.sort(key=lambda x: x["date"])
     return out
-
 
 def ending_balance(timeline: List[Dict], report_dt: datetime) -> float:
     return sum(x["amount"] for x in timeline if x["date"] <= report_dt)

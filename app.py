@@ -1,11 +1,17 @@
+# app.py
 import os
 import sys
 import logging
-from datetime import datetime
+from datetime import datetime, date
 from typing import List, Dict, Any
 
 import requests
+import pandas as pd
+import streamlit as st
 from dotenv import load_dotenv
+
+from src.reviewer import review_vendor, DATE_FMT
+from src.payday_backend import get_token, list_vendors, fetch_vendor_statement
 
 # ---------------- config / logging ----------------
 load_dotenv()
@@ -82,17 +88,16 @@ def _get_with_retry(url: str, token: str, params: Dict[str, Any] | None = None) 
     return r
 
 # ---------------- CLI ops ----------------
-def list_vendors() -> None:
+def list_vendors() -> List[Dict[str, Any]]:
     token = get_token()
     url = f"{BASE_URL}/accounting/creditors"
     r = _get_with_retry(url, token, params={"balance": "false"})
     if r.status_code >= 400:
         print(f"Error {r.status_code}: {r.text}")
         r.raise_for_status()
-    for v in r.json():
-        print(f"{v.get('id')} | {v.get('ssn')} | {v.get('name')}")
+    return r.json()
 
-def list_vendor_balances(asof: str) -> None:
+def list_vendor_balances(asof: str) -> List[Dict[str, Any]]:
     # sanity check date
     try:
         datetime.strptime(asof, "%Y-%m-%d")
@@ -106,35 +111,7 @@ def list_vendor_balances(asof: str) -> None:
     if r.status_code >= 400:
         print(f"Error {r.status_code}: {r.text}")
         r.raise_for_status()
-    data = r.json()
-    for v in data:
-        bid = v.get("id")
-        name = v.get("name")
-        bal = v.get("balance") or v.get("currentBalance")
-        print(f"{bid} | {name} | {bal}")
-
-def find_vendor(name_query: str) -> None:
-    """Simple case-insensitive contains filter on the vendors list."""
-    token = get_token()
-    url = f"{BASE_URL}/accounting/creditors"
-    r = _get_with_retry(url, token, params={"balance": "false"})
-    if r.status_code >= 400:
-        print(f"Error {r.status_code}: {r.text}")
-        r.raise_for_status()
-
-    q = name_query.lower()
-    hits = []
-    for v in r.json():
-        name = v.get("name") or ""
-        if q in name.lower():
-            hits.append(v)
-
-    if not hits:
-        print("No matches.")
-        return
-
-    for v in hits:
-        print(f"{v.get('id')} | {v.get('ssn')} | {v.get('name')}")
+    return r.json()
 
 def fetch_vendor_statement(vendor_id: str, date_from: str, date_to: str, perpage: int = 100) -> List[Dict[str, Any]]:
     token = get_token()
@@ -161,8 +138,12 @@ def fetch_vendor_statement(vendor_id: str, date_from: str, date_to: str, perpage
         if r.status_code >= 400:
             print(f"Error {r.status_code}: {r.text}")
             r.raise_for_status()
+        
         data = r.json()
-        lines = data if isinstance(data, list) else (data.get("items") or data.get("data") or data.get("results") or [])
+        logging.info(f"Raw API response for {vendor_id} (page {page}): {data}")
+        
+        lines = data.get("lines", []) if isinstance(data, dict) else data
+
         if not lines:
             break
         all_lines.extend(lines)
@@ -171,95 +152,197 @@ def fetch_vendor_statement(vendor_id: str, date_from: str, date_to: str, perpage
         page += 1
     return all_lines
 
-# ---------- printing / export ----------
-def _fmt_date(d: str) -> str:
-    try:
-        if not d:
-            return ""
-        if "T" in d:
-            return datetime.fromisoformat(d.replace("Z", "+00:00")).date().isoformat()
-        return datetime.fromisoformat(d).date().isoformat()
-    except Exception:
-        return d or ""
+# --- Streamlit app logic ---
+# --- MODIFIED: Removed caching decorator to force data to refresh on every run ---
+def run_full_review(report_date_iso: str):
+    logging.info("Starting a new full review.")
+    vendors = list_vendors()
+    logging.info(f"Found {len(vendors)} vendors.")
+    
+    total = len(vendors)
+    progress = st.progress(0.0, text=f"Reviewing vendors… 0/{total}")
 
-def print_statement(lines: List[Dict[str, Any]], vendor_id: str, date_from: str, date_to: str) -> None:
-    print(f"Statement for {vendor_id} ({date_from} → {date_to})")
-    running = 0.0
-    for ln in lines:
-        d = _fmt_date(ln.get("date") or ln.get("voucherDate") or "")
-        desc = (ln.get("description") or ln.get("text") or "").strip()
-        raw_amt = ln.get("balance") or ln.get("amount") or 0
+    rows = []
+    details = {}
+    errors = []
+
+    for i, v in enumerate(vendors, start=1):
+        vid = v["id"]
+        name = v.get("name", vid)
+        logging.info(f"Reviewing vendor {name}...")
+
         try:
-            amt = float(raw_amt)
-        except Exception:
-            amt = 0.0
-        debit = amt if amt > 0 else 0.0
-        credit = abs(amt) if amt < 0 else 0.0
-        running += amt
-        print(f"{d} | {desc} | AMT {amt:,.2f} | DR {debit:,.2f} | CR {credit:,.2f} | BAL {running:,.2f}")
+            lines = fetch_vendor_statement(vid, "2020-01-01", report_date_iso)
+            logging.info(f"Fetched {len(lines)} transactions for {name}.")
+        except Exception as e:
+            errors.append((name, str(e)))
+            progress.progress(i/total, text=f"Reviewing vendors… {i}/{total}")
+            continue
 
-def save_statement_csv(lines: List[Dict[str, Any]], out_path: str) -> None:
-    import csv
-    running = 0.0
-    with open(out_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["date", "description", "amount", "debit", "credit", "balance"])
-        for ln in lines:
-            d = ln.get("date") or ln.get("voucherDate") or ""
-            desc = (ln.get("description") or ln.get("text") or "").strip()
-            raw_amt = ln.get("balance") or ln.get("amount") or 0
-            try:
-                amt = float(raw_amt)
-            except Exception:
-                amt = 0.0
-            debit = amt if amt > 0 else 0.0
-            credit = abs(amt) if amt < 0 else 0.0
-            running += amt
-            w.writerow([d, desc, amt, debit, credit, running])
+        try:
+            review = review_vendor(lines, report_date_iso)
+            logging.info(f"Review for {name}: Balance={review['balance']}, Red Flags={len(review['red'])}, Orange Flags={len(review['orange'])}.")
+        except Exception as e:
+            errors.append((name, f"review error: {e}"))
+            progress.progress(i/total, text=f"Reviewing vendors… {i}/{total}")
+            continue
 
-# ---------------- main ----------------
-def main():
-    if len(sys.argv) < 2:
-        print(
-            "Usage:\n"
-            "  python app.py vendors [--debug]\n"
-            "  python app.py balances --asof YYYY-MM-DD [--debug]\n"
-            "  python app.py find-vendor --name \"query\" [--debug]\n"
-            "  python app.py statement --vendor-id ID --from YYYY-MM-DD --to YYYY-MM-DD [--csv out.csv] [--debug]"
-        )
-        sys.exit(0)
+        details[vid] = review
+        rows.append({
+            "Vendor": name,
+            "Balance (ISK)": review["balance"],
+            "🔴 Red Flags": "; ".join(review["red"]),
+            "🟠 Orange Flags": "; ".join(review["orange"]),
+            "id": vid,
+        })
+        progress.progress(i/total, text=f"Reviewing vendors… {i}/{total}")
 
-    cmd = sys.argv[1].lower()
+    progress.empty()
+    df = pd.DataFrame(rows).sort_values("Vendor")
+    logging.info("Final DataFrame to be displayed:")
+    logging.info(df)
+    return df, details, errors
+
+def fmt_isk(val) -> str:
     try:
-        if cmd == "vendors":
-            list_vendors()
+        v = float(val)
+        return f"{int(round(v)):,} ISK".replace(",", ".")
+    except Exception:
+        return str(val)
 
-        elif cmd == "balances":
-            idx = sys.argv.index("--asof")
-            asof = sys.argv[idx + 1]
-            list_vendor_balances(asof)
+st.set_page_config(page_title="Vendor Reviewer", layout="wide")
 
-        elif cmd == "find-vendor":
-            idx = sys.argv.index("--name")
-            q = sys.argv[idx + 1]
-            find_vendor(q)
+# ---------- Sidebar: Controls ----------
+st.sidebar.header("Controls")
+report_date = st.sidebar.date_input("Report date", value=date.today())
+search = st.sidebar.text_input("Search vendor name", value="")
+show_only_flagged = st.sidebar.checkbox("Show only flagged", value=False)
+run_review = st.sidebar.button("Run review")
 
-        elif cmd == "statement":
-            vid = sys.argv[sys.argv.index("--vendor-id") + 1]
-            dfrom = sys.argv[sys.argv.index("--from") + 1]
-            dto = sys.argv[sys.argv.index("--to") + 1]
-            lines = fetch_vendor_statement(vid, dfrom, dto)
-            print_statement(lines, vid, dfrom, dto)
-            if "--csv" in sys.argv:
-                out_csv = sys.argv[sys.argv.index("--csv") + 1]
-                save_statement_csv(lines, out_csv)
-                print(f"Saved CSV → {out_csv}")
+# ---------- Header ----------
+st.title("Vendor Reviewer")
+st.caption(f"Report date: {report_date.isoformat()}")
 
-        else:
-            print("Unknown command. Run without args to see usage.")
-    except (ValueError, IndexError):
-        print("Missing/invalid arguments. Run without args to see usage.")
-        sys.exit(1)
 
-if __name__ == "__main__":
-    main()
+# --- Main Logic: run review when button is clicked or on initial load ---
+# With no caching decorator, this will re-run on every page load
+df_vendors, details, errors = run_full_review(report_date.isoformat())
+# --- END MODIFIED ---
+
+
+# counts for the metric cards
+red_count = int((df_vendors["🔴 Red Flags"] != "").sum()) if not df_vendors.empty else 0
+orange_count = int((df_vendors["🟠 Orange Flags"] != "").sum()) if not df_vendors.empty else 0
+
+
+# ----------- Summary cards -----------
+col1, col2, col3, col4 = st.columns(4)
+with col1:
+    st.metric("Vendors reviewed", len(df_vendors))
+with col2:
+    st.metric("Red flagged", red_count)
+with col3:
+    st.metric("Orange flagged", orange_count)
+with col4:
+    st.metric("Last sync", datetime.now().strftime("%H:%M:%S"))
+
+# Show errors (if any)
+if errors:
+    with st.expander(f"Errors while reviewing ({len(errors)})", expanded=False):
+        for name, msg in errors:
+            st.write(f"- **{name}**: {msg[:300]}")
+
+
+# Vendor table
+st.dataframe(df_vendors, use_container_width=True)
+
+st.divider()
+
+# --- Main body: table (left) + detail (right) ---
+left, right = st.columns([3, 4])
+
+with left:
+    st.subheader("Vendors")
+
+    df_show = df_vendors.copy()
+    df_show["Balance (ISK)"] = df_show["Balance (ISK)"].map(fmt_isk)
+
+    st.dataframe(
+        df_show[["Vendor", "Balance (ISK)", "🔴 Red Flags", "🟠 Orange Flags"]],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    selected_vendor = st.selectbox(
+        "Select vendor",
+        options=df_vendors["Vendor"].tolist(),
+        index=0 if len(df_vendors) else None,
+    )
+    selected_row = df_vendors[df_vendors["Vendor"] == selected_vendor].iloc[0] if len(df_vendors) else None
+
+
+with right:
+    st.subheader("Vendor detail")
+    if selected_row is not None:
+        vid = selected_row["id"]
+        st.write(f"**{selected_vendor}**")
+        st.write(f"Balance (ISK): {selected_row['Balance (ISK)']:,}")
+        st.write(f"Red: {selected_row['🔴 Red Flags'] or '—'}")
+        st.write(f"Orange: {selected_row['🟠 Orange Flags'] or '—'}")
+
+        t1, t2, t3 = st.tabs(["AI review", "Transactions", "Open items"])
+
+        with t1:
+            st.markdown("**AI summary**")
+            ai_text = "This vendor shows repeated 18,004 ISK payments within 2 days, likely duplicates. Monthly pattern breaks after April."
+            st.write(ai_text)
+
+            st.markdown("**Your feedback**")
+            fb_col1, fb_col2 = st.columns([1, 3])
+            with fb_col1:
+                confirm = st.button("✅ Confirm issue")
+                dismiss = st.button("❌ Dismiss issue")
+            with fb_col2:
+                note = st.text_input("Optional note")
+
+            if confirm:
+                st.success("Flag confirmed and saved")
+            if dismiss:
+                st.warning("Flag dismissed and saved")
+
+        with t2:
+            st.markdown("**Transactions (period)**")
+
+            rev = details.get(vid, {})
+            timeline = rev.get("timeline", [])
+
+            if timeline:
+                df_tx = pd.DataFrame([
+                    {
+                        "date": tx["date"].strftime(DATE_FMT) if hasattr(tx["date"], "strftime") else tx["date"],
+                        "description": tx.get("desc", ""),
+                        "amount": tx.get("amount", 0.0),
+                    }
+                    for tx in timeline
+                ])
+                df_tx_show = df_tx.copy()
+                df_tx_show["amount"] = df_tx_show["amount"].map(fmt_isk)
+
+                st.dataframe(df_tx_show, use_container_width=True, hide_index=True)
+            else:
+                st.info("No transactions available for this vendor.")
+
+        with t3:
+            st.markdown("**Open items**")
+            df_open = pd.DataFrame([
+                {"invoice_no": "INV-1029", "date": "2025-05-30", "amount": 36008.0, "status": "Open"},
+            ])
+            st.dataframe(df_open, use_container_width=True, hide_index=True)
+
+# ---------- Footer ----------
+st.divider()
+colA, colB = st.columns([1, 5])
+with colA:
+    st.download_button("Export table (CSV)", data=df_vendors.to_csv(index=False), file_name="vendors_review.csv")
+with colB:
+    st.caption("Powered by Payday API + OpenAI. This MVP is for internal review only.")
